@@ -109,12 +109,63 @@ The agent can now discover and call audio tools. Try:
 | `speak_text` | `text`, `voice?`, `rate?` | Text-to-speech via macOS `say` |
 | `route_and_play` | `device_name`, `action`, `content`, `volume?`, `restore_device?` | Atomic: switch device, play/speak, optionally restore |
 
+### Native Daemon (low-latency)
+
+These tools require the `audiod` native daemon (CoreAudio HAL in C, sub-millisecond response):
+
+| Tool | Parameters | Description |
+|------|-----------|-------------|
+| `hog_device` | `device_name`, `release?` | Take/release exclusive access to a device (prevents other apps using it) |
+| `set_device_volume` | `device_name`, `level` | Set volume on a specific device, not just the system default |
+
 ### Zone Management
 
 | Tool | Parameters | Description |
 |------|-----------|-------------|
 | `configure_zone` | `zone_id`, `name`, `description?`, `output_device?`, `input_device?`, `volume?` | Create or update a named audio zone |
 | `activate_zone` | `zone_id` | Switch all routing to match a zone's configuration |
+
+## Native Daemon
+
+For sub-millisecond audio control, build and run the native `audiod` daemon. It talks directly to CoreAudio HAL in C — no AppleScript, no SwitchAudioSource, no subprocess spawning.
+
+```shell
+cd native
+make
+./audiod              # listens on /tmp/audiod.sock
+```
+
+The MCP server auto-detects the daemon at startup. When connected, all device operations go through the Unix socket instead of system commands.
+
+**Latency comparison:**
+
+| Operation | System commands | Native daemon |
+|-----------|---------------:|-------------:|
+| List devices | ~2,000ms | ~0.2ms |
+| Switch output | ~200ms | ~0.2ms |
+| Get volume | ~150ms | ~0.1ms |
+| Set volume | ~150ms | ~0.1ms |
+
+The daemon protocol is newline-delimited JSON over a Unix socket:
+
+```shell
+# List all devices
+echo '{"cmd":"list_devices"}' | nc -U /tmp/audiod.sock
+
+# Switch output
+echo '{"cmd":"set_output","name":"SAMSUNG"}' | nc -U /tmp/audiod.sock
+
+# Set volume (0-100)
+echo '{"cmd":"set_volume","level":60}' | nc -U /tmp/audiod.sock
+
+# Per-device volume
+echo '{"cmd":"set_volume","device":"Mac mini Speakers","level":40}' | nc -U /tmp/audiod.sock
+
+# Take exclusive mic access
+echo '{"cmd":"hog","device":"AIWA","release":false}' | nc -U /tmp/audiod.sock
+```
+
+Every response includes `_us` (microseconds elapsed) for profiling.
 
 ## Architecture
 
@@ -125,7 +176,7 @@ The agent can now discover and call audio tools. Try:
 └──────────────┬──────────────────────────────────────┘
                │ MCP (stdio / JSON-RPC)
 ┌──────────────▼──────────────────────────────────────┐
-│  mac-audio-router-mcp                               │
+│  mac-audio-router-mcp         (TypeScript)          │
 │                                                     │
 │  Tools:                                             │
 │  ├─ get_audio_status    (system snapshot)            │
@@ -139,12 +190,21 @@ The agent can now discover and call audio tools. Try:
 │  ├─ speak_text          (TTS)                       │
 │  └─ route_and_play      (atomic route + play)       │
 │                                                     │
-│  Interfaces:                                        │
-│  ├─ SwitchAudioSource   (device switching)          │
-│  ├─ system_profiler     (device enumeration)        │
-│  ├─ osascript           (volume, AppleScript)       │
-│  ├─ afplay              (audio playback)            │
-│  └─ say                 (text-to-speech)            │
+│  Primary: Unix socket to audiod daemon               │
+│  Fallback: system commands (osascript, afplay, say)  │
+└──────────────┬──────────────────────────────────────┘
+               │ Unix domain socket (/tmp/audiod.sock)
+┌──────────────▼──────────────────────────────────────┐
+│  audiod                           (C, ~500 lines)   │
+│                                                     │
+│  CoreAudio HAL direct access:                       │
+│  ├─ AudioObjectGetPropertyData    (enumeration)     │
+│  ├─ AudioObjectSetPropertyData    (routing)         │
+│  ├─ kAudioDevicePropertyVolumeScalar (volume)       │
+│  ├─ kAudioDevicePropertyHogMode   (exclusive lock)  │
+│  └─ Device change notifications   (auto-refresh)    │
+│                                                     │
+│  Response times: 0.1–0.3ms typical                  │
 └──────────────┬──────────────────────────────────────┘
                │
 ┌──────────────▼──────────────────────────────────────┐

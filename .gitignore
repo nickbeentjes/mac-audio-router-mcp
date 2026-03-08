@@ -25,3 +25,4 @@ logs/
 *.o
 *.dSYM/
 swift/KeesAudioRouter
+native/audiod

@@ -1,16 +1,50 @@
 /**
- * macOS CoreAudio interface via system commands.
+ * macOS CoreAudio interface.
  *
- * Provides device enumeration, routing, volume control, and process monitoring
- * by shelling out to macOS system utilities (system_profiler, osascript,
- * SwitchAudioSource). No native dependencies required.
+ * Primary path: native audiod daemon over Unix socket (sub-millisecond).
+ * Fallback path: system commands (osascript, SwitchAudioSource) if daemon unavailable.
+ *
+ * The audiod daemon talks directly to CoreAudio HAL in C — no intermediate
+ * processes, no AppleScript overhead.
  */
 
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import {
+  isDaemonRunning,
+  ensureDaemon,
+  nativeListDevices,
+  nativeSetOutput,
+  nativeSetInput,
+  nativeGetVolume,
+  nativeSetVolume,
+  nativeMute,
+  nativeStatus,
+  nativeHogDevice,
+  nativeSetDeviceVolume,
+  type NativeDevice,
+} from "./audiod-client.js";
 
 const exec = promisify(execFile);
+
+/** Whether to prefer the native daemon. Set at startup. */
+let useNative = false;
+
+/** Try to connect to or start the native daemon. */
+export async function initNativeDaemon(): Promise<boolean> {
+  useNative = await ensureDaemon();
+  if (useNative) {
+    console.error("audiod: native daemon connected (sub-ms latency)");
+  } else {
+    console.error("audiod: daemon not available, using system command fallback");
+  }
+  return useNative;
+}
+
+export function isNativeMode(): boolean {
+  return useNative;
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -110,10 +144,31 @@ export function getZones(): AudioZone[] {
 // ---------------------------------------------------------------------------
 
 /**
- * List all audio devices using `system_profiler SPAudioDataType`.
- * Falls back to SwitchAudioSource if available.
+ * List all audio devices.
+ * Native path: audiod daemon (CoreAudio HAL, ~0.2ms).
+ * Fallback: system_profiler / SwitchAudioSource (~2-3s).
  */
 export async function listDevices(): Promise<AudioDevice[]> {
+  // Try native daemon first
+  if (useNative) {
+    try {
+      const native = await nativeListDevices();
+      return native.map((d: NativeDevice) => ({
+        id: String(d.id),
+        uid: d.uid,
+        name: d.name,
+        type: d.input_channels > 0 ? ("input" as const) : ("output" as const),
+        transportType: mapTransport(d.transport),
+        isDefault: d.is_default_output || d.is_default_input,
+        volume: d.volume !== undefined && d.volume >= 0 ? Math.round(d.volume * 100) : undefined,
+      }));
+    } catch {
+      // Daemon died, fall through to system commands
+      useNative = false;
+      console.error("audiod: daemon connection lost, falling back to system commands");
+    }
+  }
+
   const devices: AudioDevice[] = [];
 
   // Try SwitchAudioSource first (more detailed)
@@ -263,15 +318,36 @@ function inferDeviceType(item: Record<string, unknown>): AudioDevice["type"] {
   return "output";
 }
 
+/** Map audiod transport strings to our type. */
+function mapTransport(t: string): AudioDevice["transportType"] {
+  switch (t) {
+    case "built-in": return "built-in";
+    case "bluetooth": case "bluetooth-le": return "bluetooth";
+    case "hdmi": case "displayport": return "hdmi";
+    case "usb": return "usb";
+    case "airplay": return "airplay";
+    case "virtual": case "aggregate": return "virtual";
+    default: return "unknown";
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Routing
 // ---------------------------------------------------------------------------
 
 /**
  * Set the default output device by name.
- * Requires SwitchAudioSource (`brew install switchaudio-osx`).
+ * Native: audiod (CoreAudio HAL, ~0.2ms).
+ * Fallback: SwitchAudioSource or osascript.
  */
 export async function setOutputDevice(deviceName: string): Promise<string> {
+  if (useNative) {
+    try {
+      return await nativeSetOutput(deviceName);
+    } catch {
+      useNative = false;
+    }
+  }
   try {
     await exec("/opt/homebrew/bin/SwitchAudioSource", ["-s", deviceName, "-t", "output"]);
     return `Output device set to: ${deviceName}`;
@@ -297,6 +373,13 @@ export async function setOutputDevice(deviceName: string): Promise<string> {
  * Set the default input device by name.
  */
 export async function setInputDevice(deviceName: string): Promise<string> {
+  if (useNative) {
+    try {
+      return await nativeSetInput(deviceName);
+    } catch {
+      useNative = false;
+    }
+  }
   try {
     await exec("/opt/homebrew/bin/SwitchAudioSource", ["-s", deviceName, "-t", "input"]);
     return `Input device set to: ${deviceName}`;
@@ -315,6 +398,14 @@ export async function setInputDevice(deviceName: string): Promise<string> {
 
 /** Get the current system volume (0-100). */
 export async function getVolume(): Promise<number> {
+  if (useNative) {
+    try {
+      const { volume } = await nativeGetVolume();
+      return volume;
+    } catch {
+      useNative = false;
+    }
+  }
   const { stdout } = await exec("/usr/bin/osascript", [
     "-e",
     "output volume of (get volume settings)",
@@ -324,6 +415,13 @@ export async function getVolume(): Promise<number> {
 
 /** Set the system volume (0-100). */
 export async function setVolume(level: number): Promise<string> {
+  if (useNative) {
+    try {
+      return await nativeSetVolume(level);
+    } catch {
+      useNative = false;
+    }
+  }
   const clamped = Math.max(0, Math.min(100, Math.round(level)));
   await exec("/usr/bin/osascript", [
     "-e",
@@ -334,6 +432,14 @@ export async function setVolume(level: number): Promise<string> {
 
 /** Get mute state. */
 export async function getMuted(): Promise<boolean> {
+  if (useNative) {
+    try {
+      const { muted } = await nativeGetVolume();
+      return muted;
+    } catch {
+      useNative = false;
+    }
+  }
   const { stdout } = await exec("/usr/bin/osascript", [
     "-e",
     "output muted of (get volume settings)",
@@ -343,6 +449,13 @@ export async function getMuted(): Promise<boolean> {
 
 /** Set mute state. */
 export async function setMuted(muted: boolean): Promise<string> {
+  if (useNative) {
+    try {
+      return await nativeMute(muted);
+    } catch {
+      useNative = false;
+    }
+  }
   await exec("/usr/bin/osascript", [
     "-e",
     `set volume output muted ${muted}`,

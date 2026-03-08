@@ -29,8 +29,11 @@ import {
   speak,
   getZones,
   configureZones,
+  initNativeDaemon,
+  isNativeMode,
   type AudioZone,
 } from "./audio.js";
+import { nativeHogDevice, nativeSetDeviceVolume } from "./audiod-client.js";
 
 // ---------------------------------------------------------------------------
 // Server
@@ -345,14 +348,57 @@ server.tool(
   },
 );
 
+// --- Native daemon tools (only available when audiod is running) ---
+
+server.tool(
+  "hog_device",
+  "Take exclusive access to an audio device (prevents other apps from using it). Requires the native audiod daemon.",
+  {
+    device_name: z.string().describe("Device name to take exclusive access to"),
+    release: z.boolean().optional().describe("Set to true to release exclusive access"),
+  },
+  async ({ device_name, release }) => {
+    if (!isNativeMode()) {
+      return {
+        content: [{ type: "text", text: "Hog mode requires the native audiod daemon. Build it with: cd native && make" }],
+        isError: true,
+      };
+    }
+    const result = await nativeHogDevice(device_name, release ?? false);
+    return { content: [{ type: "text", text: result }] };
+  },
+);
+
+server.tool(
+  "set_device_volume",
+  "Set volume on a specific device (not just the default). Requires the native audiod daemon.",
+  {
+    device_name: z.string().describe("Device name"),
+    level: z.number().min(0).max(100).describe("Volume level 0-100"),
+  },
+  async ({ device_name, level }) => {
+    if (!isNativeMode()) {
+      return {
+        content: [{ type: "text", text: "Per-device volume requires the native audiod daemon. Build it with: cd native && make" }],
+        isError: true,
+      };
+    }
+    const result = await nativeSetDeviceVolume(device_name, level);
+    return { content: [{ type: "text", text: result }] };
+  },
+);
+
 // ---------------------------------------------------------------------------
 // Start server
 // ---------------------------------------------------------------------------
 
 async function main() {
+  // Try to connect to native audiod daemon
+  await initNativeDaemon();
+
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error("mac-audio-router-mcp server running on stdio");
+  console.error(`mac-audio-router-mcp running (native: ${isNativeMode()})`);
 }
 
 main().catch((err) => {
