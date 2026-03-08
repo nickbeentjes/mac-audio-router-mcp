@@ -1,0 +1,27 @@
+node_modules/
+build/
+*.js.map
+*.d.ts
+!src/**/*.d.ts
+
+# macOS
+.DS_Store
+*.swp
+
+# Environment / secrets
+.env
+.env.*
+config/.env
+
+# Logs
+logs/
+*.log
+
+# IDE
+.vscode/
+.idea/
+
+# Swift build artifacts
+*.o
+*.dSYM/
+swift/KeesAudioRouter

@@ -1,0 +1,37 @@
+{
+  "name": "mac-audio-router-mcp",
+  "version": "0.1.0",
+  "description": "MCP server for macOS audio routing, multi-zone device management, and microphone control",
+  "type": "module",
+  "main": "build/index.js",
+  "bin": {
+    "mac-audio-router-mcp": "build/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "start": "node build/index.js",
+    "inspect": "npx @modelcontextprotocol/inspector build/index.js"
+  },
+  "keywords": [
+    "mcp",
+    "audio",
+    "macos",
+    "coreaudio",
+    "routing",
+    "model-context-protocol",
+    "ai-tools"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
