@@ -21,8 +21,13 @@ logs/
 .vscode/
 .idea/
 
-# Swift build artifacts
+# Native build artifacts
 *.o
 *.dSYM/
-swift/KeesAudioRouter
 native/audiod
+native/tests/test_audiod
+native/tests/test_audiod_asan
+
+# Test / tooling output
+coverage/
+*.tsbuildinfo

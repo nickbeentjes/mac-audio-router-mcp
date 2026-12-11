@@ -1,819 +1,542 @@
 /*
- * audiod — Native macOS CoreAudio daemon
+ * audiod - small CoreAudio control daemon for mac-audio-router-mcp.
  *
- * Direct CoreAudio HAL access over a Unix domain socket.
- * No AppleScript, no SwitchAudioSource, no subprocess spawning.
+ * Listens on a Unix domain socket and answers newline-delimited JSON
+ * requests, one JSON object per line:
  *
- * Protocol: newline-delimited JSON over Unix socket.
- *   Request:  {"cmd":"list_devices"}\n
- *   Response: {"ok":true,"devices":[...]}\n
+ *   {"cmd":"list_devices"}\n  ->  {"ok":true,"devices":[...],"_us":123}\n
  *
- * Build: cc -O2 -o audiod audiod.c -framework CoreAudio -framework AudioToolbox
- * Run:   ./audiod /tmp/audiod.sock
+ * Access control: the socket is created with mode 0600 in a per-user
+ * directory, and every connection's peer uid is checked with getpeereid(), so
+ * only processes running as the same user can issue commands.
+ *
+ * Usage: audiod [-v] [SOCKET_PATH]
+ *
+ * The socket path is taken from the first argument, else $AUDIOD_SOCK, else
+ * ~/Library/Application Support/mac-audio-router-mcp/audiod.sock.
  */
-
-#include <CoreAudio/CoreAudio.h>
-#include <AudioToolbox/AudioToolbox.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <pwd.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+#include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <sys/un.h>
-#include <sys/select.h>
-#include <signal.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <time.h>
+#include <unistd.h>
+
+#include "coreaudio_backend.h"
+#include "dispatch.h"
+#include "json.h"
+#include "linebuf.h"
+
+#define MAX_CLIENTS 16
+#define READ_CHUNK 4096
+#define MAX_PENDING_OUTPUT ((size_t)4 * 1024 * 1024)
+#define IDLE_TIMEOUT_SECONDS 60
+#define DEFAULT_SOCKET_DIR "Library/Application Support/mac-audio-router-mcp"
+#define DEFAULT_SOCKET_NAME "audiod.sock"
 
 /* --------------------------------------------------------------------------
- * Configuration
+ * Clients
  * -------------------------------------------------------------------------- */
 
-#define MAX_DEVICES     64
-#define MAX_CLIENTS     16
-#define BUF_SIZE        8192
-#define MAX_JSON        65536
-#define DEFAULT_SOCK    "/tmp/audiod.sock"
+struct client {
+    int fd; /* -1 when the slot is free */
+    struct linebuf in;
+    char *out; /* queued response bytes not yet written */
+    size_t out_len;
+    size_t out_off;
+    time_t last_active; /* CLOCK_MONOTONIC seconds */
+    int failed;         /* close as soon as possible */
+};
 
-/* --------------------------------------------------------------------------
- * JSON helpers (minimal, no dependencies)
- * -------------------------------------------------------------------------- */
+static struct client clients[MAX_CLIENTS];
+static struct jbuf response;
+static const struct audio_backend *backend;
+static int verbose;
 
-static char json_buf[MAX_JSON];
-static int json_pos;
+static volatile sig_atomic_t stop_requested = 0;
 
-static void json_reset(void)  { json_pos = 0; json_buf[0] = 0; }
-static void json_raw(const char *s) {
-    int len = (int)strlen(s);
-    if (json_pos + len < MAX_JSON - 1) {
-        memcpy(json_buf + json_pos, s, len);
-        json_pos += len;
-        json_buf[json_pos] = 0;
+static void handle_signal(int sig)
+{
+    (void)sig;
+    stop_requested = 1;
+}
+
+static time_t monotonic_seconds(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec;
+}
+
+static long elapsed_us(const struct timespec *t0, const struct timespec *t1)
+{
+    return (long)(t1->tv_sec - t0->tv_sec) * 1000000L + (t1->tv_nsec - t0->tv_nsec) / 1000L;
+}
+
+static void client_close(struct client *c)
+{
+    if (c->fd >= 0) close(c->fd);
+    free(c->out);
+    c->fd = -1;
+    c->out = NULL;
+    c->out_len = 0;
+    c->out_off = 0;
+    c->failed = 0;
+}
+
+static size_t client_pending(const struct client *c)
+{
+    return c->out_len - c->out_off;
+}
+
+/* Queue bytes for a client. Marks the client failed if they cannot be queued. */
+static void client_queue(struct client *c, const char *data, size_t n)
+{
+    if (c->failed) return;
+
+    /* Reclaim the already-written prefix before growing. */
+    if (c->out_off > 0) {
+        memmove(c->out, c->out + c->out_off, client_pending(c));
+        c->out_len -= c->out_off;
+        c->out_off = 0;
     }
-}
-static void json_str(const char *key, const char *val) {
-    char escaped[2048];
-    int j = 0;
-    for (int i = 0; val[i] && j < (int)sizeof(escaped) - 2; i++) {
-        if (val[i] == '"' || val[i] == '\\') escaped[j++] = '\\';
-        escaped[j++] = val[i];
+    if (c->out_len + n > MAX_PENDING_OUTPUT) {
+        c->failed = 1; /* client is not reading its responses */
+        return;
     }
-    escaped[j] = 0;
-    char tmp[2200];
-    snprintf(tmp, sizeof(tmp), "\"%s\":\"%s\"", key, escaped);
-    json_raw(tmp);
-}
-static void json_int(const char *key, int val) {
-    char tmp[128];
-    snprintf(tmp, sizeof(tmp), "\"%s\":%d", key, val);
-    json_raw(tmp);
-}
-static void json_uint(const char *key, unsigned int val) {
-    char tmp[128];
-    snprintf(tmp, sizeof(tmp), "\"%s\":%u", key, val);
-    json_raw(tmp);
-}
-static void json_float(const char *key, float val) {
-    char tmp[128];
-    snprintf(tmp, sizeof(tmp), "\"%s\":%.2f", key, val);
-    json_raw(tmp);
-}
-static void json_bool(const char *key, int val) {
-    char tmp[128];
-    snprintf(tmp, sizeof(tmp), "\"%s\":%s", key, val ? "true" : "false");
-    json_raw(tmp);
+    char *p = realloc(c->out, c->out_len + n);
+    if (!p) {
+        c->failed = 1;
+        return;
+    }
+    c->out = p;
+    memcpy(c->out + c->out_len, data, n);
+    c->out_len += n;
 }
 
-/* --------------------------------------------------------------------------
- * CoreAudio helpers
- * -------------------------------------------------------------------------- */
-
-static int get_device_name(AudioDeviceID id, char *buf, int buflen)
+/* Write as much queued output as the socket accepts right now. */
+static void client_flush(struct client *c)
 {
-    CFStringRef name = NULL;
-    UInt32 size = sizeof(CFStringRef);
-    AudioObjectPropertyAddress addr = {
-        kAudioDevicePropertyDeviceNameCFString,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    OSStatus st = AudioObjectGetPropertyData(id, &addr, 0, NULL, &size, &name);
-    if (st != noErr || !name) return -1;
-    CFStringGetCString(name, buf, buflen, kCFStringEncodingUTF8);
-    CFRelease(name);
-    return 0;
-}
-
-static int get_device_uid(AudioDeviceID id, char *buf, int buflen)
-{
-    CFStringRef uid = NULL;
-    UInt32 size = sizeof(CFStringRef);
-    AudioObjectPropertyAddress addr = {
-        kAudioDevicePropertyDeviceUID,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    OSStatus st = AudioObjectGetPropertyData(id, &addr, 0, NULL, &size, &uid);
-    if (st != noErr || !uid) return -1;
-    CFStringGetCString(uid, buf, buflen, kCFStringEncodingUTF8);
-    CFRelease(uid);
-    return 0;
-}
-
-static int get_channel_count(AudioDeviceID id, AudioObjectPropertyScope scope)
-{
-    AudioObjectPropertyAddress addr = {
-        kAudioDevicePropertyStreamConfiguration,
-        scope,
-        kAudioObjectPropertyElementMain
-    };
-    UInt32 size = 0;
-    OSStatus st = AudioObjectGetPropertyDataSize(id, &addr, 0, NULL, &size);
-    if (st != noErr || size == 0) return 0;
-
-    AudioBufferList *bl = (AudioBufferList *)malloc(size);
-    if (!bl) return 0;
-    st = AudioObjectGetPropertyData(id, &addr, 0, NULL, &size, bl);
-    if (st != noErr) { free(bl); return 0; }
-
-    int channels = 0;
-    for (UInt32 i = 0; i < bl->mNumberBuffers; i++)
-        channels += bl->mBuffers[i].mNumberChannels;
-    free(bl);
-    return channels;
-}
-
-static UInt32 get_transport_type(AudioDeviceID id)
-{
-    UInt32 transport = 0;
-    UInt32 size = sizeof(transport);
-    AudioObjectPropertyAddress addr = {
-        kAudioDevicePropertyTransportType,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    AudioObjectGetPropertyData(id, &addr, 0, NULL, &size, &transport);
-    return transport;
-}
-
-static const char *transport_string(UInt32 t)
-{
-    switch (t) {
-        case kAudioDeviceTransportTypeBuiltIn:      return "built-in";
-        case kAudioDeviceTransportTypeBluetooth:     return "bluetooth";
-        case kAudioDeviceTransportTypeBluetoothLE:   return "bluetooth-le";
-        case kAudioDeviceTransportTypeHDMI:          return "hdmi";
-        case kAudioDeviceTransportTypeDisplayPort:   return "displayport";
-        case kAudioDeviceTransportTypeUSB:           return "usb";
-        case kAudioDeviceTransportTypeAirPlay:       return "airplay";
-        case kAudioDeviceTransportTypeVirtual:       return "virtual";
-        case kAudioDeviceTransportTypeAggregate:     return "aggregate";
-        default:                                     return "unknown";
+    while (!c->failed && client_pending(c) > 0) {
+        ssize_t w = write(c->fd, c->out + c->out_off, client_pending(c));
+        if (w > 0) {
+            c->out_off += (size_t)w;
+        } else if (w < 0 && errno == EINTR) {
+            continue;
+        } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return; /* poll() will tell us when there is room */
+        } else {
+            c->failed = 1; /* peer went away or hard error */
+        }
+    }
+    if (client_pending(c) == 0) {
+        c->out_len = 0;
+        c->out_off = 0;
     }
 }
 
-static AudioDeviceID get_default_device(AudioObjectPropertySelector sel)
+/* linebuf callback: handle one request line from a client. */
+static void on_line(void *ctx, const char *line, size_t len, int overflow)
 {
-    AudioDeviceID id = 0;
-    UInt32 size = sizeof(id);
-    AudioObjectPropertyAddress addr = {
-        sel,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &id);
-    return id;
-}
+    struct client *c = ctx;
+    struct timespec t0, t1;
+    char timing[48];
 
-static OSStatus set_default_device(AudioObjectPropertySelector sel, AudioDeviceID id)
-{
-    AudioObjectPropertyAddress addr = {
-        sel,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    return AudioObjectSetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL,
-                                       sizeof(AudioDeviceID), &id);
-}
+    if (c->failed) return;
 
-static float get_device_volume(AudioDeviceID id, AudioObjectPropertyScope scope)
-{
-    Float32 vol = 0;
-    UInt32 size = sizeof(vol);
-    AudioObjectPropertyAddress addr = {
-        kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-        scope,
-        kAudioObjectPropertyElementMain
-    };
-    /* Try virtual main volume first */
-    if (AudioObjectGetPropertyData(id, &addr, 0, NULL, &size, &vol) == noErr)
-        return vol;
-
-    /* Fall back to channel 1 volume */
-    addr.mSelector = kAudioDevicePropertyVolumeScalar;
-    addr.mElement = 1;
-    if (AudioObjectGetPropertyData(id, &addr, 0, NULL, &size, &vol) == noErr)
-        return vol;
-
-    return -1;
-}
-
-static OSStatus set_device_volume(AudioDeviceID id, AudioObjectPropertyScope scope, float vol)
-{
-    Float32 v = vol;
-    UInt32 size = sizeof(v);
-    AudioObjectPropertyAddress addr = {
-        kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-        scope,
-        kAudioObjectPropertyElementMain
-    };
-    OSStatus st = AudioObjectSetPropertyData(id, &addr, 0, NULL, size, &v);
-    if (st == noErr) return st;
-
-    /* Fall back to per-channel */
-    addr.mSelector = kAudioDevicePropertyVolumeScalar;
-    int chans = get_channel_count(id, scope);
-    for (int ch = 1; ch <= chans; ch++) {
-        addr.mElement = (UInt32)ch;
-        AudioObjectSetPropertyData(id, &addr, 0, NULL, size, &v);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (overflow) {
+        dispatch_error(&response, "Request too long");
+    } else {
+        dispatch_request(backend, line, len, &response);
     }
-    return noErr;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+
+    if (!jbuf_ok(&response)) {
+        /* Never send a truncated object: replace it with a small error. */
+        dispatch_error(&response, "Out of memory while building response");
+    }
+
+    /* Every reply is a single object; splice the timing in before its '}'. */
+    if (jbuf_ok(&response) && response.len > 0 && response.data[response.len - 1] == '}') {
+        response.len--;
+        int n = snprintf(timing, sizeof(timing), ",\"_us\":%ld}\n", elapsed_us(&t0, &t1));
+        if (n > 0) jbuf_raw_n(&response, timing, (size_t)n);
+    }
+    if (!jbuf_ok(&response)) {
+        c->failed = 1;
+        return;
+    }
+
+    client_queue(c, response.data, response.len);
+    if (verbose) {
+        /* The response is escaped JSON, so it is safe to print as-is. */
+        fprintf(stderr, "audiod: %.*s", response.len > 160 ? 160 : (int)response.len,
+                response.data);
+        if (response.len > 160) fputs("...\n", stderr);
+    }
 }
 
-static int get_mute(AudioDeviceID id, AudioObjectPropertyScope scope)
+static void client_read(struct client *c)
 {
-    UInt32 muted = 0;
-    UInt32 size = sizeof(muted);
-    AudioObjectPropertyAddress addr = {
-        kAudioDevicePropertyMute,
-        scope,
-        kAudioObjectPropertyElementMain
-    };
-    AudioObjectGetPropertyData(id, &addr, 0, NULL, &size, &muted);
-    return (int)muted;
+    char chunk[READ_CHUNK];
+    ssize_t n = read(c->fd, chunk, sizeof(chunk));
+
+    if (n > 0) {
+        c->last_active = monotonic_seconds();
+        linebuf_feed(&c->in, chunk, (size_t)n, on_line, c);
+        client_flush(c);
+    } else if (n == 0) {
+        c->failed = 1; /* EOF */
+    } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        c->failed = 1;
+    }
 }
 
-static OSStatus set_mute(AudioDeviceID id, AudioObjectPropertyScope scope, int muted)
+static int set_nonblocking(int fd)
 {
-    UInt32 m = (UInt32)muted;
-    AudioObjectPropertyAddress addr = {
-        kAudioDevicePropertyMute,
-        scope,
-        kAudioObjectPropertyElementMain
-    };
-    return AudioObjectSetPropertyData(id, &addr, 0, NULL, sizeof(m), &m);
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return -1;
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-static pid_t get_hog_mode(AudioDeviceID id)
+static void accept_clients(int server_fd)
 {
-    pid_t pid = -1;
-    UInt32 size = sizeof(pid);
-    AudioObjectPropertyAddress addr = {
-        kAudioDevicePropertyHogMode,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    AudioObjectGetPropertyData(id, &addr, 0, NULL, &size, &pid);
-    return pid;
-}
+    for (;;) {
+        uid_t peer_uid = (uid_t)-1;
+        gid_t peer_gid = (gid_t)-1;
+        struct client *slot = NULL;
 
-static OSStatus set_hog_mode(AudioDeviceID id, pid_t pid)
-{
-    AudioObjectPropertyAddress addr = {
-        kAudioDevicePropertyHogMode,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    return AudioObjectSetPropertyData(id, &addr, 0, NULL, sizeof(pid), &pid);
-}
+        int fd = accept(server_fd, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINTR) continue;
+            return; /* EAGAIN: no more pending connections */
+        }
 
-static float get_sample_rate(AudioDeviceID id)
-{
-    Float64 rate = 0;
-    UInt32 size = sizeof(rate);
-    AudioObjectPropertyAddress addr = {
-        kAudioDevicePropertyNominalSampleRate,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    AudioObjectGetPropertyData(id, &addr, 0, NULL, &size, &rate);
-    return (float)rate;
-}
+        /* Only the user who started the daemon may talk to it. */
+        if (getpeereid(fd, &peer_uid, &peer_gid) != 0 || peer_uid != geteuid()) {
+            if (verbose) fprintf(stderr, "audiod: rejected connection from another user\n");
+            close(fd);
+            continue;
+        }
+        if (set_nonblocking(fd) != 0) {
+            close(fd);
+            continue;
+        }
 
-/* --------------------------------------------------------------------------
- * Find device by name (case-insensitive substring match)
- * -------------------------------------------------------------------------- */
-
-static AudioDeviceID find_device_by_name(const char *name)
-{
-    AudioObjectPropertyAddress addr = {
-        kAudioHardwarePropertyDevices,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    UInt32 size = 0;
-    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &size) != noErr)
-        return 0;
-
-    int count = (int)(size / sizeof(AudioDeviceID));
-    AudioDeviceID *ids = (AudioDeviceID *)malloc(size);
-    if (!ids) return 0;
-    AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, ids);
-
-    AudioDeviceID found = 0;
-    for (int i = 0; i < count; i++) {
-        char dname[256];
-        if (get_device_name(ids[i], dname, sizeof(dname)) == 0) {
-            if (strcasestr(dname, name)) {
-                found = ids[i];
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            if (clients[i].fd < 0) {
+                slot = &clients[i];
                 break;
             }
         }
-    }
-    free(ids);
-    return found;
-}
-
-/* --------------------------------------------------------------------------
- * Command handlers
- * -------------------------------------------------------------------------- */
-
-static void cmd_list_devices(void)
-{
-    AudioObjectPropertyAddress addr = {
-        kAudioHardwarePropertyDevices,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    UInt32 size = 0;
-    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &size) != noErr) {
-        json_reset();
-        json_raw("{\"ok\":false,\"error\":\"Failed to enumerate devices\"}");
-        return;
-    }
-
-    int count = (int)(size / sizeof(AudioDeviceID));
-    AudioDeviceID *ids = (AudioDeviceID *)malloc(size);
-    if (!ids) { json_reset(); json_raw("{\"ok\":false,\"error\":\"OOM\"}"); return; }
-    AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, ids);
-
-    AudioDeviceID def_out = get_default_device(kAudioHardwarePropertyDefaultOutputDevice);
-    AudioDeviceID def_in  = get_default_device(kAudioHardwarePropertyDefaultInputDevice);
-
-    json_reset();
-    json_raw("{\"ok\":true,\"devices\":[");
-
-    int first = 1;
-    for (int i = 0; i < count; i++) {
-        char name[256], uid[256];
-        if (get_device_name(ids[i], name, sizeof(name)) != 0) continue;
-        if (get_device_uid(ids[i], uid, sizeof(uid)) != 0) uid[0] = 0;
-
-        int in_ch  = get_channel_count(ids[i], kAudioObjectPropertyScopeInput);
-        int out_ch = get_channel_count(ids[i], kAudioObjectPropertyScopeOutput);
-        UInt32 transport = get_transport_type(ids[i]);
-        float rate = get_sample_rate(ids[i]);
-        float vol = get_device_volume(ids[i], kAudioObjectPropertyScopeOutput);
-        int muted = get_mute(ids[i], kAudioObjectPropertyScopeOutput);
-        pid_t hog = get_hog_mode(ids[i]);
-
-        if (!first) json_raw(",");
-        first = 0;
-
-        json_raw("{");
-        json_uint("id", ids[i]);
-        json_raw(","); json_str("uid", uid);
-        json_raw(","); json_str("name", name);
-        json_raw(","); json_str("transport", transport_string(transport));
-        json_raw(","); json_int("input_channels", in_ch);
-        json_raw(","); json_int("output_channels", out_ch);
-        json_raw(","); json_float("sample_rate", rate);
-        json_raw(","); json_bool("is_default_output", ids[i] == def_out);
-        json_raw(","); json_bool("is_default_input", ids[i] == def_in);
-        if (vol >= 0) { json_raw(","); json_float("volume", vol); }
-        json_raw(","); json_bool("muted", muted);
-        json_raw(","); json_int("hog_pid", (int)hog);
-        json_raw("}");
-    }
-
-    json_raw("]}");
-    free(ids);
-}
-
-static void cmd_set_output(const char *name)
-{
-    json_reset();
-    AudioDeviceID id = find_device_by_name(name);
-    if (!id) {
-        json_raw("{\"ok\":false,\"error\":\"Device not found: ");
-        json_raw(name);
-        json_raw("\"}");
-        return;
-    }
-    OSStatus st = set_default_device(kAudioHardwarePropertyDefaultOutputDevice, id);
-    if (st == noErr) {
-        char dname[256];
-        get_device_name(id, dname, sizeof(dname));
-        json_raw("{\"ok\":true,\"device\":\"");
-        json_raw(dname);
-        json_raw("\",\"id\":");
-        char tmp[32]; snprintf(tmp, sizeof(tmp), "%u", id); json_raw(tmp);
-        json_raw("}");
-    } else {
-        char tmp[128]; snprintf(tmp, sizeof(tmp), "{\"ok\":false,\"error\":\"CoreAudio error %d\"}", (int)st);
-        json_raw(tmp);
-    }
-}
-
-static void cmd_set_input(const char *name)
-{
-    json_reset();
-    AudioDeviceID id = find_device_by_name(name);
-    if (!id) {
-        json_raw("{\"ok\":false,\"error\":\"Device not found: ");
-        json_raw(name);
-        json_raw("\"}");
-        return;
-    }
-    OSStatus st = set_default_device(kAudioHardwarePropertyDefaultInputDevice, id);
-    if (st == noErr) {
-        char dname[256];
-        get_device_name(id, dname, sizeof(dname));
-        json_raw("{\"ok\":true,\"device\":\"");
-        json_raw(dname);
-        json_raw("\"}");
-    } else {
-        char tmp[128]; snprintf(tmp, sizeof(tmp), "{\"ok\":false,\"error\":\"CoreAudio error %d\"}", (int)st);
-        json_raw(tmp);
-    }
-}
-
-static void cmd_get_volume(void)
-{
-    json_reset();
-    AudioDeviceID id = get_default_device(kAudioHardwarePropertyDefaultOutputDevice);
-    float vol = get_device_volume(id, kAudioObjectPropertyScopeOutput);
-    int muted = get_mute(id, kAudioObjectPropertyScopeOutput);
-    char tmp[256];
-    snprintf(tmp, sizeof(tmp), "{\"ok\":true,\"volume\":%.2f,\"volume_pct\":%d,\"muted\":%s}",
-             vol, (int)(vol * 100), muted ? "true" : "false");
-    json_raw(tmp);
-}
-
-static void cmd_set_volume(float vol)
-{
-    json_reset();
-    AudioDeviceID id = get_default_device(kAudioHardwarePropertyDefaultOutputDevice);
-    float v = vol / 100.0f; /* normalize 0-100 to 0-1 */
-    if (v < 0) v = 0; if (v > 1) v = 1;
-    OSStatus st = set_device_volume(id, kAudioObjectPropertyScopeOutput, v);
-    if (st == noErr) {
-        char tmp[128]; snprintf(tmp, sizeof(tmp), "{\"ok\":true,\"volume_pct\":%d}", (int)(v * 100));
-        json_raw(tmp);
-    } else {
-        json_raw("{\"ok\":false,\"error\":\"Failed to set volume\"}");
-    }
-}
-
-static void cmd_mute(int muted)
-{
-    json_reset();
-    AudioDeviceID id = get_default_device(kAudioHardwarePropertyDefaultOutputDevice);
-    OSStatus st = set_mute(id, kAudioObjectPropertyScopeOutput, muted);
-    if (st == noErr) {
-        char tmp[64]; snprintf(tmp, sizeof(tmp), "{\"ok\":true,\"muted\":%s}", muted ? "true" : "false");
-        json_raw(tmp);
-    } else {
-        json_raw("{\"ok\":false,\"error\":\"Failed to set mute\"}");
-    }
-}
-
-static void cmd_hog(const char *name, int release)
-{
-    json_reset();
-    AudioDeviceID id = find_device_by_name(name);
-    if (!id) {
-        json_raw("{\"ok\":false,\"error\":\"Device not found\"}");
-        return;
-    }
-    pid_t pid = release ? -1 : getpid();
-    OSStatus st = set_hog_mode(id, pid);
-    if (st == noErr) {
-        char tmp[128]; snprintf(tmp, sizeof(tmp), "{\"ok\":true,\"hog_pid\":%d}", (int)pid);
-        json_raw(tmp);
-    } else {
-        char tmp[128]; snprintf(tmp, sizeof(tmp), "{\"ok\":false,\"error\":\"Hog mode failed: %d\"}", (int)st);
-        json_raw(tmp);
-    }
-}
-
-static void cmd_set_device_volume(const char *name, float vol)
-{
-    json_reset();
-    AudioDeviceID id = find_device_by_name(name);
-    if (!id) {
-        json_raw("{\"ok\":false,\"error\":\"Device not found\"}");
-        return;
-    }
-    float v = vol / 100.0f;
-    if (v < 0) v = 0; if (v > 1) v = 1;
-    OSStatus st = set_device_volume(id, kAudioObjectPropertyScopeOutput, v);
-    if (st == noErr) {
-        char tmp[128]; snprintf(tmp, sizeof(tmp), "{\"ok\":true,\"volume_pct\":%d}", (int)(v * 100));
-        json_raw(tmp);
-    } else {
-        json_raw("{\"ok\":false,\"error\":\"Failed to set volume\"}");
-    }
-}
-
-static void cmd_status(void)
-{
-    json_reset();
-    AudioDeviceID def_out = get_default_device(kAudioHardwarePropertyDefaultOutputDevice);
-    AudioDeviceID def_in  = get_default_device(kAudioHardwarePropertyDefaultInputDevice);
-
-    char out_name[256] = "none", in_name[256] = "none";
-    get_device_name(def_out, out_name, sizeof(out_name));
-    get_device_name(def_in, in_name, sizeof(in_name));
-
-    float vol = get_device_volume(def_out, kAudioObjectPropertyScopeOutput);
-    int muted = get_mute(def_out, kAudioObjectPropertyScopeOutput);
-
-    json_raw("{\"ok\":true,");
-    json_str("default_output", out_name);
-    json_raw(","); json_uint("default_output_id", def_out);
-    json_raw(","); json_str("default_input", in_name);
-    json_raw(","); json_uint("default_input_id", def_in);
-    json_raw(","); json_float("volume", vol);
-    json_raw(","); json_int("volume_pct", (int)(vol * 100));
-    json_raw(","); json_bool("muted", muted);
-    json_raw("}");
-}
-
-/* --------------------------------------------------------------------------
- * Request parser (minimal JSON — expects flat objects)
- * -------------------------------------------------------------------------- */
-
-/* Extract a string value for a key from JSON. Returns NULL if not found. */
-static const char *json_get_str(const char *json, const char *key, char *out, int outlen)
-{
-    char pattern[128];
-    snprintf(pattern, sizeof(pattern), "\"%s\":", key);
-    const char *p = strstr(json, pattern);
-    if (!p) return NULL;
-    p += strlen(pattern);
-    while (*p == ' ') p++;
-    if (*p == '"') {
-        p++;
-        int i = 0;
-        while (*p && *p != '"' && i < outlen - 1) {
-            if (*p == '\\' && *(p+1)) { p++; }
-            out[i++] = *p++;
+        if (!slot) {
+            close(fd); /* at capacity */
+            continue;
         }
-        out[i] = 0;
-        return out;
+
+        slot->fd = fd;
+        slot->failed = 0;
+        slot->last_active = monotonic_seconds();
+        linebuf_init(&slot->in);
     }
-    return NULL;
-}
-
-static int json_get_float(const char *json, const char *key, float *out)
-{
-    char pattern[128];
-    snprintf(pattern, sizeof(pattern), "\"%s\":", key);
-    const char *p = strstr(json, pattern);
-    if (!p) return -1;
-    p += strlen(pattern);
-    while (*p == ' ') p++;
-    *out = strtof(p, NULL);
-    return 0;
-}
-
-static int json_get_int_val(const char *json, const char *key, int *out)
-{
-    char pattern[128];
-    snprintf(pattern, sizeof(pattern), "\"%s\":", key);
-    const char *p = strstr(json, pattern);
-    if (!p) return -1;
-    p += strlen(pattern);
-    while (*p == ' ') p++;
-    if (strncmp(p, "true", 4) == 0) { *out = 1; return 0; }
-    if (strncmp(p, "false", 5) == 0) { *out = 0; return 0; }
-    *out = (int)strtol(p, NULL, 10);
-    return 0;
 }
 
 /* --------------------------------------------------------------------------
- * Dispatch
+ * Socket setup
  * -------------------------------------------------------------------------- */
 
-static void dispatch(const char *req)
+static const char *home_directory(void)
 {
-    char cmd[64] = {0};
-    char name[256] = {0};
-    float fval = 0;
-    int ival = 0;
+    const char *home = getenv("HOME");
+    if (home && home[0] == '/') return home;
+    struct passwd *pw = getpwuid(getuid());
+    return (pw && pw->pw_dir && pw->pw_dir[0] == '/') ? pw->pw_dir : NULL;
+}
 
-    json_get_str(req, "cmd", cmd, sizeof(cmd));
+/*
+ * Build the default socket path and make sure its directory exists, belongs
+ * to us and is not writable by anyone else.
+ */
+static int default_socket_path(char *buf, size_t buflen)
+{
+    char dir[PATH_MAX];
+    struct stat st;
+    const char *home = home_directory();
 
-    if (strcmp(cmd, "list_devices") == 0) {
-        cmd_list_devices();
-    } else if (strcmp(cmd, "status") == 0) {
-        cmd_status();
-    } else if (strcmp(cmd, "set_output") == 0) {
-        json_get_str(req, "name", name, sizeof(name));
-        cmd_set_output(name);
-    } else if (strcmp(cmd, "set_input") == 0) {
-        json_get_str(req, "name", name, sizeof(name));
-        cmd_set_input(name);
-    } else if (strcmp(cmd, "get_volume") == 0) {
-        cmd_get_volume();
-    } else if (strcmp(cmd, "set_volume") == 0) {
-        if (json_get_str(req, "device", name, sizeof(name)) && json_get_float(req, "level", &fval) == 0) {
-            cmd_set_device_volume(name, fval);
-        } else if (json_get_float(req, "level", &fval) == 0) {
-            cmd_set_volume(fval);
+    if (!home) {
+        fprintf(stderr, "audiod: cannot determine home directory; pass a socket path\n");
+        return -1;
+    }
+    if (snprintf(dir, sizeof(dir), "%s/%s", home, DEFAULT_SOCKET_DIR) >= (int)sizeof(dir)) {
+        fprintf(stderr, "audiod: home directory path is too long\n");
+        return -1;
+    }
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+        fprintf(stderr, "audiod: cannot create %s: %s\n", dir, strerror(errno));
+        return -1;
+    }
+    if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "audiod: %s is not a directory\n", dir);
+        return -1;
+    }
+    if (st.st_uid != geteuid() || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        fprintf(stderr, "audiod: refusing to use %s: it must be owned by you and not "
+                        "writable by others\n", dir);
+        return -1;
+    }
+    if (snprintf(buf, buflen, "%s/%s", dir, DEFAULT_SOCKET_NAME) >= (int)buflen) {
+        fprintf(stderr, "audiod: socket path is too long\n");
+        return -1;
+    }
+    return 0;
+}
+
+/*
+ * Take an exclusive lock next to the socket so that two daemons can never
+ * serve (or unlink) the same path. The descriptor is intentionally kept open
+ * for the life of the process.
+ */
+static int acquire_lock(const char *sock_path)
+{
+    char lock_path[PATH_MAX];
+    if (snprintf(lock_path, sizeof(lock_path), "%s.lock", sock_path) >= (int)sizeof(lock_path)) {
+        fprintf(stderr, "audiod: socket path is too long\n");
+        return -1;
+    }
+    int fd = open(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        fprintf(stderr, "audiod: cannot open lock file %s: %s\n", lock_path, strerror(errno));
+        return -1;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if (errno == EWOULDBLOCK) {
+            fprintf(stderr, "audiod: another audiod is already serving %s\n", sock_path);
         } else {
-            json_reset();
-            json_raw("{\"ok\":false,\"error\":\"Missing 'level' parameter\"}");
+            fprintf(stderr, "audiod: cannot lock %s: %s\n", lock_path, strerror(errno));
         }
-    } else if (strcmp(cmd, "mute") == 0) {
-        json_get_int_val(req, "muted", &ival);
-        cmd_mute(ival);
-    } else if (strcmp(cmd, "hog") == 0) {
-        json_get_str(req, "device", name, sizeof(name));
-        json_get_int_val(req, "release", &ival);
-        cmd_hog(name, ival);
-    } else {
-        json_reset();
-        json_raw("{\"ok\":false,\"error\":\"Unknown command: ");
-        json_raw(cmd);
-        json_raw("\"}");
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/*
+ * Remove a leftover socket from a previous run. Anything at the path that is
+ * not a socket owned by us is left alone and treated as an error.
+ */
+static int remove_stale_socket(const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        if (errno == ENOENT) return 0;
+        fprintf(stderr, "audiod: cannot stat %s: %s\n", path, strerror(errno));
+        return -1;
+    }
+    if (!S_ISSOCK(st.st_mode)) {
+        fprintf(stderr, "audiod: refusing to replace %s: it is not a socket\n", path);
+        return -1;
+    }
+    if (st.st_uid != geteuid()) {
+        fprintf(stderr, "audiod: refusing to replace %s: it belongs to another user\n", path);
+        return -1;
+    }
+    if (unlink(path) != 0) {
+        fprintf(stderr, "audiod: cannot remove stale socket %s: %s\n", path, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static int open_server_socket(const char *path, struct stat *bound)
+{
+    struct sockaddr_un addr;
+
+    if (strlen(path) >= sizeof(addr.sun_path)) {
+        fprintf(stderr, "audiod: socket path is too long (%zu bytes, limit %zu): %s\n",
+                strlen(path), sizeof(addr.sun_path) - 1, path);
+        return -1;
+    }
+    if (remove_stale_socket(path) != 0) return -1;
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        perror("audiod: socket");
+        return -1;
+    }
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, strlen(path) + 1);
+
+    /* Create the socket inode private from the start, then pin the mode. */
+    umask(077);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        fprintf(stderr, "audiod: cannot bind %s: %s\n", path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (chmod(path, 0600) != 0 || lstat(path, bound) != 0) {
+        fprintf(stderr, "audiod: cannot secure %s: %s\n", path, strerror(errno));
+        close(fd);
+        unlink(path);
+        return -1;
+    }
+    if (listen(fd, MAX_CLIENTS) != 0 || set_nonblocking(fd) != 0) {
+        fprintf(stderr, "audiod: cannot listen on %s: %s\n", path, strerror(errno));
+        close(fd);
+        unlink(path);
+        return -1;
+    }
+    return fd;
+}
+
+/* Unlink the socket on exit, but only if it is still the one we created. */
+static void remove_own_socket(const char *path, const struct stat *bound)
+{
+    struct stat st;
+    if (lstat(path, &st) == 0 && S_ISSOCK(st.st_mode) && st.st_dev == bound->st_dev &&
+        st.st_ino == bound->st_ino) {
+        unlink(path);
     }
 }
 
 /* --------------------------------------------------------------------------
- * Socket server
+ * Main loop
  * -------------------------------------------------------------------------- */
 
-static volatile int running = 1;
-static void handle_signal(int sig) { (void)sig; running = 0; }
-
-static void set_nonblock(int fd)
+static void usage(FILE *f)
 {
-    int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    fprintf(f,
+            "Usage: audiod [-v] [SOCKET_PATH]\n"
+            "\n"
+            "  -v           log each response to stderr\n"
+            "  -h, --help   show this help\n"
+            "  --version    print the version\n"
+            "\n"
+            "SOCKET_PATH defaults to $AUDIOD_SOCK, then to\n"
+            "~/" DEFAULT_SOCKET_DIR "/" DEFAULT_SOCKET_NAME "\n");
+}
+
+static void serve(int server_fd)
+{
+    while (!stop_requested) {
+        struct pollfd fds[MAX_CLIENTS + 1];
+        struct client *owner[MAX_CLIENTS + 1];
+        nfds_t nfds = 0;
+
+        fds[nfds].fd = server_fd;
+        fds[nfds].events = POLLIN;
+        fds[nfds].revents = 0;
+        owner[nfds++] = NULL;
+
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            struct client *c = &clients[i];
+            if (c->fd < 0) continue;
+            fds[nfds].fd = c->fd;
+            /* Do not read more requests until earlier replies are delivered. */
+            fds[nfds].events = client_pending(c) > 0 ? POLLOUT : POLLIN;
+            fds[nfds].revents = 0;
+            owner[nfds++] = c;
+        }
+
+        int ready = poll(fds, nfds, 1000);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            perror("audiod: poll");
+            break;
+        }
+
+        time_t now = monotonic_seconds();
+        for (nfds_t i = 1; i < nfds; i++) {
+            struct client *c = owner[i];
+            if (fds[i].revents & POLLOUT) {
+                client_flush(c);
+            } else if (fds[i].revents & POLLIN) {
+                client_read(c);
+            } else if (fds[i].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+                c->failed = 1;
+            }
+            if (!c->failed && now - c->last_active > IDLE_TIMEOUT_SECONDS) c->failed = 1;
+            if (c->failed) client_close(c);
+        }
+
+        if (fds[0].revents & POLLIN) accept_clients(server_fd);
+    }
 }
 
 int main(int argc, char **argv)
 {
-    const char *sock_path = argc > 1 ? argv[1] : DEFAULT_SOCK;
+    char default_path[PATH_MAX];
+    const char *sock_path = NULL;
+    struct sigaction sa;
+    struct stat bound;
 
-    signal(SIGINT,  handle_signal);
-    signal(SIGTERM, handle_signal);
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            usage(stdout);
+            return 0;
+        } else if (strcmp(argv[i], "--version") == 0) {
+            puts("audiod " AUDIOD_VERSION);
+            return 0;
+        } else if (strcmp(argv[i], "-v") == 0) {
+            verbose = 1;
+        } else if (argv[i][0] == '-' || sock_path) {
+            usage(stderr);
+            return 2;
+        } else {
+            sock_path = argv[i];
+        }
+    }
+
+    if (!sock_path) {
+        const char *env = getenv("AUDIOD_SOCK");
+        if (env && env[0] != '\0') sock_path = env;
+    }
+    if (!sock_path) {
+        if (default_socket_path(default_path, sizeof(default_path)) != 0) return 1;
+        sock_path = default_path;
+    }
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
-    /* Remove stale socket */
-    unlink(sock_path);
+    for (int i = 0; i < MAX_CLIENTS; i++) clients[i].fd = -1;
+    jbuf_init(&response);
+    backend = coreaudio_backend();
 
-    int server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (server_fd < 0) { perror("socket"); return 1; }
+    int lock_fd = acquire_lock(sock_path);
+    if (lock_fd < 0) return 1;
 
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+    int server_fd = open_server_socket(sock_path, &bound);
+    if (server_fd < 0) return 1;
 
-    if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        perror("bind"); close(server_fd); return 1;
+    fprintf(stderr, "audiod " AUDIOD_VERSION " listening on %s (pid %d)\n", sock_path,
+            (int)getpid());
+
+    serve(server_fd);
+
+    fprintf(stderr, "audiod: shutting down\n");
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (clients[i].fd >= 0) client_close(&clients[i]);
     }
-    if (listen(server_fd, MAX_CLIENTS) < 0) {
-        perror("listen"); close(server_fd); return 1;
-    }
-
-    set_nonblock(server_fd);
-    fprintf(stderr, "audiod listening on %s (pid %d)\n", sock_path, getpid());
-
-    int clients[MAX_CLIENTS];
-    char client_bufs[MAX_CLIENTS][BUF_SIZE];
-    int client_buf_len[MAX_CLIENTS];
-    memset(clients, -1, sizeof(clients));
-    memset(client_buf_len, 0, sizeof(client_buf_len));
-
-    while (running) {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(server_fd, &rfds);
-        int maxfd = server_fd;
-
-        for (int i = 0; i < MAX_CLIENTS; i++) {
-            if (clients[i] >= 0) {
-                FD_SET(clients[i], &rfds);
-                if (clients[i] > maxfd) maxfd = clients[i];
-            }
-        }
-
-        struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
-        int ready = select(maxfd + 1, &rfds, NULL, NULL, &tv);
-        if (ready < 0) {
-            if (errno == EINTR) continue;
-            perror("select");
-            break;
-        }
-
-        /* Accept new connections */
-        if (FD_ISSET(server_fd, &rfds)) {
-            int client_fd = accept(server_fd, NULL, NULL);
-            if (client_fd >= 0) {
-                set_nonblock(client_fd);
-                int placed = 0;
-                for (int i = 0; i < MAX_CLIENTS; i++) {
-                    if (clients[i] < 0) {
-                        clients[i] = client_fd;
-                        client_buf_len[i] = 0;
-                        placed = 1;
-                        break;
-                    }
-                }
-                if (!placed) {
-                    close(client_fd); /* Too many clients */
-                }
-            }
-        }
-
-        /* Read from clients */
-        for (int i = 0; i < MAX_CLIENTS; i++) {
-            if (clients[i] < 0 || !FD_ISSET(clients[i], &rfds)) continue;
-
-            char tmp[BUF_SIZE];
-            ssize_t n = read(clients[i], tmp, sizeof(tmp) - 1);
-            if (n <= 0) {
-                close(clients[i]);
-                clients[i] = -1;
-                client_buf_len[i] = 0;
-                continue;
-            }
-            tmp[n] = 0;
-
-            /* Append to client buffer */
-            int space = BUF_SIZE - client_buf_len[i] - 1;
-            if (n > space) n = space;
-            memcpy(client_bufs[i] + client_buf_len[i], tmp, n);
-            client_buf_len[i] += (int)n;
-            client_bufs[i][client_buf_len[i]] = 0;
-
-            /* Process complete lines */
-            char *line_start = client_bufs[i];
-            char *newline;
-            while ((newline = strchr(line_start, '\n')) != NULL) {
-                *newline = 0;
-
-                if (strlen(line_start) > 0) {
-                    struct timespec t0, t1;
-                    clock_gettime(CLOCK_MONOTONIC, &t0);
-
-                    dispatch(line_start);
-
-                    clock_gettime(CLOCK_MONOTONIC, &t1);
-                    long us = (t1.tv_sec - t0.tv_sec) * 1000000 +
-                              (t1.tv_nsec - t0.tv_nsec) / 1000;
-
-                    /* Append timing to response */
-                    int len = json_pos;
-                    if (len > 1 && json_buf[len-1] == '}') {
-                        json_pos = len - 1;
-                        char tbuf[64];
-                        snprintf(tbuf, sizeof(tbuf), ",\"_us\":%ld}", us);
-                        json_raw(tbuf);
-                    }
-
-                    json_raw("\n");
-
-                    /* Send response */
-                    ssize_t w = write(clients[i], json_buf, json_pos);
-                    (void)w;
-
-                    fprintf(stderr, "[%ldus] %s -> %.*s",
-                            us, line_start,
-                            json_pos > 120 ? 120 : json_pos, json_buf);
-                }
-
-                line_start = newline + 1;
-            }
-
-            /* Shift remaining data */
-            int remain = client_buf_len[i] - (int)(line_start - client_bufs[i]);
-            if (remain > 0)
-                memmove(client_bufs[i], line_start, remain);
-            client_buf_len[i] = remain;
-            client_bufs[i][remain] = 0;
-        }
-    }
-
-    fprintf(stderr, "audiod shutting down\n");
-    for (int i = 0; i < MAX_CLIENTS; i++)
-        if (clients[i] >= 0) close(clients[i]);
     close(server_fd);
-    unlink(sock_path);
+    remove_own_socket(sock_path, &bound);
+    close(lock_fd);
+    jbuf_free(&response);
     return 0;
 }
