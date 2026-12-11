@@ -1,5 +1,7 @@
 # mac-audio-router-mcp
 
+[![CI](https://github.com/nickbeentjes/mac-audio-router-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/nickbeentjes/mac-audio-router-mcp/actions/workflows/ci.yml)
+
 An [MCP](https://modelcontextprotocol.io) server that lets an AI agent inspect and control audio on a Mac: list devices, switch the default output or input, set volume and mute, define named "zones" (device + volume presets), and play a file or speak text on a chosen output.
 
 It has two parts:
