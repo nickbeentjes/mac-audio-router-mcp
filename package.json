@@ -1,17 +1,32 @@
 {
   "name": "mac-audio-router-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MCP server for macOS audio routing, multi-zone device management, and microphone control",
   "type": "module",
   "main": "build/index.js",
   "bin": {
     "mac-audio-router-mcp": "build/index.js"
   },
+  "files": [
+    "build/",
+    "native/*.c",
+    "native/*.h",
+    "native/Makefile",
+    "native/tests/*.c",
+    "native/tests/*.h"
+  ],
   "scripts": {
-    "build": "tsc",
-    "dev": "tsc --watch",
+    "build": "tsc -p tsconfig.build.json",
+    "build:native": "make -C native",
+    "prepare": "npm run build",
+    "dev": "tsc -p tsconfig.build.json --watch",
     "start": "node build/index.js",
-    "inspect": "npx @modelcontextprotocol/inspector build/index.js"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint . --max-warnings 0",
+    "test": "vitest run",
+    "test:native": "make -C native test",
+    "bench": "node scripts/benchmark.mjs",
+    "inspect": "npx @modelcontextprotocol/inspector node build/index.js"
   },
   "keywords": [
     "mcp",
@@ -22,16 +37,32 @@
     "model-context-protocol",
     "ai-tools"
   ],
+  "author": "Nick Beentjes",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nickbeentjes/mac-audio-router-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/nickbeentjes/mac-audio-router-mcp/issues"
+  },
+  "homepage": "https://github.com/nickbeentjes/mac-audio-router-mcp#readme",
+  "os": [
+    "darwin"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.0",
-    "zod": "^3.24.0"
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
-    "typescript": "^5.7.0"
-  },
-  "engines": {
-    "node": ">=18.0.0"
+    "@eslint/js": "^10.0.0",
+    "@types/node": "^22.20.8",
+    "eslint": "^10.0.0",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.75.0",
+    "vitest": "^5.1.2"
   }
 }
