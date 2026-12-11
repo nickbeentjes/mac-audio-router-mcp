@@ -11,7 +11,7 @@ It has two parts:
 
 Version 0.2.0. Experimental; not published to npm. Read this section before relying on it.
 
-**Covered by automated tests** (run locally; see [Development](#development)):
+**Covered by automated tests** (run in CI on `macos-latest`; see [Development](#development)):
 
 - TypeScript unit tests (156) with every system command and the daemon mocked, including hostile device names, text, voices and file paths.
 - C unit tests (363 checks, also run under AddressSanitizer/UBSan) for JSON escaping, the request parser, line framing, device-name matching and the request dispatcher against a mock backend, including malformed and randomised input.
@@ -23,7 +23,6 @@ Version 0.2.0. Experimental; not published to npm. Read this section before rely
 - The SwitchAudioSource fallback. It is exercised only through mocks; the tool was not installed on the development machine.
 - Bluetooth, HDMI, AirPlay, USB and aggregate devices. The development machine (a Mac mini on macOS 26, Apple Silicon) has only its built-in speakers. Transport types are reported as CoreAudio gives them; nothing device-specific has been tried.
 - Intel Macs and macOS versions older than 26.
-- There is no hosted CI yet. A GitHub Actions workflow has been written but is not in the repository at this commit.
 
 ## Requirements
 
