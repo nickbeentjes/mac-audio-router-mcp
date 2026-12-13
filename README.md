@@ -9,6 +9,10 @@ It has two parts:
 - a TypeScript MCP server (stdio transport), and
 - `audiod`, an optional small C daemon that talks to the CoreAudio HAL directly over a Unix socket. Without it the server falls back to `osascript` and, if installed, [SwitchAudioSource](https://github.com/deweller/switchaudio-osx).
 
+## Why
+
+I wanted my AI agents on a Mac mini to choose which speaker they talk through, set volume and use the microphone, without me touching the machine. The first commit was made by Kees, my own agent running on that Mac mini, from my brief. For 0.2.0 I had the whole thing reviewed and rewritten: JSON handling in the C daemon made safe, every request validated, the socket made private to the user, and tests added on both sides. The Status section below says plainly what is and isn't verified.
+
 ## Status
 
 Version 0.2.0. Experimental; not published to npm. Read this section before relying on it.
